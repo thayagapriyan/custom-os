@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+	  xmlns:java="http://www.mulesoft.org/schema/mule/java"
+	  xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	  xmlns="http://www.mulesoft.org/schema/mule/core"
+	  xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	  xsi:schemaLocation="
+		http://www.mulesoft.org/schema/mule/core  http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+		http://www.mulesoft.org/schema/mule/http  http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+		http://www.mulesoft.org/schema/mule/os    http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd
+		http://www.mulesoft.org/schema/mule/java  http://www.mulesoft.org/schema/mule/java/current/mule-java.xsd">
+
+	<!-- HTTP Listener -->
+	<http:listener-config name="HTTP_Listener_config" doc:name="HTTP Listener config" doc:id="41678588-be4c-496f-b3a4-cd11966dfa29">
+		<http:listener-connection host="0.0.0.0" port="8081" />
+	</http:listener-config>
+
+	<!-- ==============================================================
+	     APPROACH 1 (V1) — XML-declared Object Store
+	     Store is defined here as a global Spring bean.
+	     Java class receives it from app.registry and writes the key.
+	     OS Connector <os:retrieve> can read it because the store IS
+	     in the Mule app context.
+	     Class: XmlBasedObjectStoreInitializer
+	     ============================================================== -->
+	<os:object-store
+		name="myCustomStoreV1"
+		doc:name="V1 — XML-Declared In-Memory Store"
+		persistent="true"
+		maxEntries="100"
+		entryTtl="1"
+		entryTtlUnit="HOURS" />
+
+	<!-- V1 INIT — Java class writes the key -->
+	<flow name="v1InitStoreFlow" doc:id="v1-init-flow">
+		<http:listener
+			config-ref="HTTP_Listener_config"
+			path="/os/v1/init"
+			allowedMethods="GET"
+			doc:name="GET /os/v1/init" />
+
+		<!-- No-arg constructor; the store is passed as a method argument below -->
+		<java:new
+			class="com.mycompany.customos.XmlBasedObjectStoreInitializer"
+			constructor="XmlBasedObjectStoreInitializer()"
+			target="initializer"
+			doc:name="new XmlBasedObjectStoreInitializer()" />
+
+		<!-- Pass the XML-declared store from the Mule registry to the Java method -->
+		<java:invoke
+			instance="#[vars.initializer]"
+			class="com.mycompany.customos.XmlBasedObjectStoreInitializer"
+			method="writeToStore(org.mule.runtime.api.store.ObjectStore)"
+			doc:name="writeToStore(myCustomStoreV1)">
+			<java:args>
+				#[{ arg0: app.registry['myCustomStoreV1'] }]
+			</java:args>
+		</java:invoke>
+
+		<set-payload value="#[payload]" mimeType="text/plain" doc:name="Return status" />
+	</flow>
+
+	<!-- V1 READ — OS Connector reads the key (works because store is a Spring bean) -->
+	<flow name="v1ReadStoreFlow" doc:id="v1-read-flow">
+		<http:listener
+			config-ref="HTTP_Listener_config"
+			path="/os/v1/read"
+			allowedMethods="GET"
+			doc:name="GET /os/v1/read" />
+
+		<os:retrieve
+			key="greeting"
+			objectStore="myCustomStoreV1"
+			doc:name="OS Connector: retrieve 'greeting' from myCustomStoreV1" />
+
+		<set-payload value="#[payload]" mimeType="text/plain" doc:name="Return value" />
+	</flow>
+
+	<!-- ==============================================================
+	     APPROACH 2 (V2) — Fully Java-managed Object Store
+	     No <os:object-store> global config.
+	     Java class receives ObjectStoreManager from the Mule registry
+	     and creates the store programmatically.
+	     BOTH write AND read go through Java because the programmatically
+	     created store is not a Spring bean, so <os:retrieve> cannot
+	     resolve it by name.
+	     Class: JavaBasedObjectStoreInitializer
+	     ============================================================== -->
+
+	<!-- V2 INIT — Java creates the store via ObjectStoreManager and writes the key -->
+	<!-- Usage: GET /os/v2/init?storeName=myStore&key=myKey&value=myValue -->
+	<flow name="v2InitStoreFlow" doc:id="v2-init-flow">
+		<http:listener
+			config-ref="HTTP_Listener_config"
+			path="/os/v2/init"
+			allowedMethods="GET"
+			doc:name="GET /os/v2/init" />
+
+		<!--
+			Inject ObjectStoreManager from Mule's registry into the constructor.
+			'_muleObjectStoreManager' is the internal bean name Mule registers it under.
+		-->
+		<set-variable value="#[attributes.queryParams.storeName default 'myCustomStoreV2']" doc:name="Set storeName" variableName="storeName"/>
+		<set-variable value="#[attributes.queryParams.key default 'greeting']" doc:name="Set key" variableName="storeKey"/>
+		<set-variable value="#[attributes.queryParams.value default 'Hello from Java-Based ObjectStore! (V2)']" doc:name="Set value" variableName="storeValue"/>
+
+		<java:new
+			class="com.mycompany.customos.JavaBasedObjectStoreInitializer"
+			constructor="JavaBasedObjectStoreInitializer(org.mule.runtime.api.store.ObjectStoreManager, String)"
+			target="initializer"
+			doc:name="new JavaBasedObjectStoreInitializer(ObjectStoreManager, storeName)">
+			<java:args><![CDATA[
+				#[{ arg0: app.registry['_muleObjectStoreManager'], arg1: vars.storeName }]
+			]]></java:args>
+		</java:new>
+
+		<!-- writeToStore(key, value) creates the store internally and stores the key -->
+		<java:invoke
+			instance="#[vars.initializer]"
+			class="com.mycompany.customos.JavaBasedObjectStoreInitializer"
+			method="writeToStore(String, String)"
+			doc:name="writeToStore(key, value)">
+			<java:args>
+				#[{ arg0: vars.storeKey, arg1: vars.storeValue }]
+			</java:args>
+		</java:invoke>
+
+		<set-payload value="#[payload]" mimeType="text/plain" doc:name="Return status" />
+	</flow>
+
+	<!-- V2 READ — Java reads the key (OS Connector skipped; store not in Spring context) -->
+	<!-- Usage: GET /os/v2/read?storeName=myStore&key=myKey -->
+	<flow name="v2ReadStoreFlow" doc:id="v2-read-flow">
+		<http:listener
+			config-ref="HTTP_Listener_config"
+			path="/os/v2/read"
+			allowedMethods="GET"
+			doc:name="GET /os/v2/read" />
+
+		<set-variable value="#[attributes.queryParams.storeName default 'myCustomStoreV2']" doc:name="Set storeName" variableName="storeName"/>
+		<set-variable value="#[attributes.queryParams.key default 'greeting']" doc:name="Set key" variableName="storeKey"/>
+
+		<java:new
+			class="com.mycompany.customos.JavaBasedObjectStoreInitializer"
+			constructor="JavaBasedObjectStoreInitializer(org.mule.runtime.api.store.ObjectStoreManager, String)"
+			target="initializer"
+			doc:name="new JavaBasedObjectStoreInitializer(ObjectStoreManager, storeName)">
+			<java:args><![CDATA[
+				#[{ arg0: app.registry['_muleObjectStoreManager'], arg1: vars.storeName }]
+			]]></java:args>
+		</java:new>
+
+		<!-- readFromStore(key) retrieves the key via ObjectStoreManager — pure Java read -->
+		<java:invoke
+			instance="#[vars.initializer]"
+			class="com.mycompany.customos.JavaBasedObjectStoreInitializer"
+			method="readFromStore(String)"
+			doc:name="readFromStore(key)">
+			<java:args>
+				#[{ arg0: vars.storeKey }]
+			</java:args>
+		</java:invoke>
+
+		<set-payload value="#[payload]" mimeType="text/plain" doc:name="Return value" />
+	</flow>
+
+	<!-- =========================================================
+	     Original health-check flow (kept)
+	     GET http://localhost:8081/os
+	     ========================================================= -->
+	<flow name="custom-osFlow" doc:id="84867e8f-bb71-47b2-96b5-cbffd311c4ec">
+		<http:listener
+			doc:name="Listener"
+			doc:id="41272e2d-6008-4a0f-ae8c-5809f740aeab"
+			config-ref="HTTP_Listener_config"
+			path="/os" />
+		<set-payload value="Custom OS Application is running." mimeType="text/plain" doc:name="Health check" />
+	</flow>
+
+</mule>
